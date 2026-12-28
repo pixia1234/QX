@@ -10,7 +10,8 @@
     var MAX_RUNTIME_MS = 10 * 60 * 1000;
     var HOME_CHANNEL = "homepage_feeds";
     var HOME_POINT_STYLE = "DOWNWARD_POINT";
-    var SCRIPT_VERSION = "2026-12-28.4";
+    var MEMBER_POINT_CHANNEL = "MEMBERPOINT";
+    var SCRIPT_VERSION = "2026-12-28.5";
 
     var API = {
       CALENDAR: "com.alipay.amic.biz.rpc.signin.h5.queryMemberSigninCalendar",
@@ -24,7 +25,8 @@
       EXECUTE_TASK: "com.alipay.amic.memtask.h5.MemTaskManagerFacade.executeTask",
       HOME_QUERY_TASK_LIST: "com.alipay.alipaymember.biz.rpc.membertask.h5.queryTaskList",
       HOME_APPLY_TASK: "com.alipay.alipaymember.biz.rpc.membertask.h5.applyTask",
-      HOME_COMPLETE_TASK: "com.alipay.alipaymember.biz.rpc.membertask.h5.completeTask"
+      HOME_COMPLETE_TASK: "com.alipay.alipaymember.biz.rpc.membertask.h5.completeTask",
+      MEMBER_POINT_AWARD: "com.alipay.alipaymember.biz.rpc.membertask.h5.award"
     };
 
     var running = false;
@@ -96,6 +98,7 @@
         signIn: null,
         homeFindPoint: null,
         homeTasks: null,
+        memberPoint: null,
         lastRunAt: 0,
         homeLastRunAt: 0
       };
@@ -1316,34 +1319,269 @@
       });
     }
 
+    function isMemberPointPhaseStyle(style) {
+      return style === "MOTIVATED_TASK" || style === "WELFARE_TASK";
+    }
+
+    function collectMemberPointProcesses(data) {
+      var lists = collectHomePointLists(data);
+      var processes = [];
+      var seenProcess = [];
+      var seenKeys = {};
+
+      function addProcess(p) {
+        if (!p || typeof p !== "object") return;
+        if (seenProcess.indexOf(p) !== -1) return;
+        seenProcess.push(p);
+        var style = homePointProcessStyle(p);
+        var stages = Array.isArray(p.stageProcessList) ? p.stageProcessList : [];
+        if (!isMemberPointPhaseStyle(style) && stages.length === 0) return;
+        var pid = String(p.taskProcessId || p.processId || "");
+        var cfgId = p.taskConfig && p.taskConfig.taskConfigId ? String(p.taskConfig.taskConfigId) : "";
+        var key = pid ? "pid:" + pid : (style + ":" + cfgId + ":" + String(processes.length));
+        if (seenKeys[key]) return;
+        seenKeys[key] = true;
+        processes.push(p);
+      }
+
+      for (var i = 0; i < lists.processes.length; i++) addProcess(lists.processes[i]);
+
+      var seenNodes = [];
+      function walk(node, depth) {
+        if (!node || typeof node !== "object" || depth > 8) return;
+        if (seenNodes.indexOf(node) !== -1) return;
+        seenNodes.push(node);
+        if (Array.isArray(node)) {
+          for (var ai = 0; ai < node.length && ai < 100; ai++) walk(node[ai], depth + 1);
+          return;
+        }
+        if (Array.isArray(node.taskProcessList)) {
+          for (var ti = 0; ti < node.taskProcessList.length; ti++) addProcess(node.taskProcessList[ti]);
+        }
+        if (Array.isArray(node.taskProcessVOList)) {
+          for (var vi = 0; vi < node.taskProcessVOList.length; vi++) addProcess(node.taskProcessVOList[vi]);
+        }
+        for (var k in node) {
+          if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+          var v = node[k];
+          if (v && typeof v === "object") walk(v, depth + 1);
+        }
+      }
+      walk(data, 0);
+
+      return {
+        processes: processes,
+        configCount: lists.configs.length,
+        processCount: lists.processes.length,
+        configStyles: summarizeTaskStyles(lists.configs, homePointConfigStyle),
+        processStyles: summarizeTaskStyles(lists.processes, homePointProcessStyle)
+      };
+    }
+
+    function memberPointStageClaimable(stage) {
+      if (!stage || typeof stage !== "object") return { ok: false, reason: "无阶段数据" };
+      var status = String(stage.stageStatus || "");
+      if (status === "AWARDED") return { ok: false, reason: "已领取" };
+      if (status === "EXPIRED") return { ok: false, reason: "已过期" };
+      if (status !== "COMPLETE") return { ok: false, reason: status || "未完成" };
+      var material = stage.materialMap && typeof stage.materialMap === "object" ? stage.materialMap : {};
+      var awardType = String(stage.awardType || material.awardType || "");
+      var awardPoint = Number(stage.awardPoint || material.awardPoint || 0);
+      if (awardType !== "POINT" && !(awardType === "" && awardPoint > 0)) {
+        return { ok: false, reason: "奖励类型 " + (awardType || "未知") + " 非积分" };
+      }
+      var outBizNo = stage.awardRelatedOutBizNo || stage.awardOutBizNo || "";
+      if (!outBizNo) return { ok: false, reason: "缺少奖励流水号" };
+      return {
+        ok: true,
+        awardType: awardType || "POINT",
+        outBizNo: String(outBizNo),
+        awardPoint: isFinite(awardPoint) && awardPoint > 0 ? awardPoint : 0
+      };
+    }
+
+    function awardMemberPointStage(process, stage, stageLabel) {
+      var taskProcessId = String(process && (process.taskProcessId || process.processId) || "");
+      var outBizNo = String(stage && (stage.awardRelatedOutBizNo || stage.awardOutBizNo) || "");
+      if (!taskProcessId || !outBizNo) {
+        log("阶段奖励跳过 " + stageLabel + ": 缺少任务或奖励流水号");
+        return Promise.resolve({ status: "skipped" });
+      }
+      return rpc(API.MEMBER_POINT_AWARD, {
+        taskProcessId: taskProcessId,
+        awardRelatedOutBizNo: outBizNo
+      }).then(function (res) {
+        if (!responseSuccess(res)) {
+          log("阶段奖励领取失败 " + stageLabel + ": " + errorMessage(res));
+          return { status: "failed" };
+        }
+        var data = getResultData(res);
+        var next = data && (data.availableTaskProcess || data.taskProcessVO);
+        var points = Number(stage.awardPoint || (stage.materialMap && stage.materialMap.awardPoint) || 0);
+        log("阶段奖励领取成功 " + stageLabel + (isFinite(points) && points > 0 ? " +" + points + "积分" : ""));
+        return { status: "done", process: next || null };
+      }).catch(function (e) {
+        log("阶段奖励领取异常 " + stageLabel + ": " + e.message);
+        return { status: "failed" };
+      });
+    }
+
+    function runMemberPointPhaseTasks() {
+      log("查询会员积分阶段任务...");
+      return rpc(API.HOME_QUERY_TASK_LIST, { relatedChannel: MEMBER_POINT_CHANNEL }).then(function (res) {
+        if (!responseSuccess(res)) {
+          log("会员积分阶段任务查询失败: " + errorMessage(res));
+          return {
+            status: "failed",
+            message: "会员积分阶段任务查询失败: " + errorMessage(res),
+            awarded: 0,
+            failed: 0,
+            skipped: 0
+          };
+        }
+        var picked = collectMemberPointProcesses(res);
+        var processes = picked.processes;
+        if (!processes.length) {
+          var keys = [];
+          var unwrapped = getResultData(res);
+          if (unwrapped && typeof unwrapped === "object" && !Array.isArray(unwrapped)) {
+            keys = Object.keys(unwrapped).slice(0, 12);
+          }
+          log("未找到会员积分阶段任务: keys=" + (keys.length ? keys.join(",") : "-") +
+            ", configs=" + picked.configCount +
+            ", processes=" + picked.processCount +
+            ", configStyles=" + picked.configStyles +
+            ", processStyles=" + picked.processStyles);
+          return {
+            status: "skipped",
+            message: "会员积分阶段任务当前无任务",
+            awarded: 0,
+            failed: 0,
+            skipped: 0
+          };
+        }
+        var awarded = 0;
+        var failed = 0;
+        var skipped = 0;
+        var chain = Promise.resolve();
+        for (var i = 0; i < processes.length; i++) {
+          (function (process) {
+            chain = chain.then(function () {
+              var style = homePointProcessStyle(process) || "UNKNOWN";
+              var pid = String(process.taskProcessId || process.processId || "");
+              var stages = Array.isArray(process.stageProcessList) ? process.stageProcessList : [];
+              if (!pid || !stages.length) {
+                log("会员积分阶段任务跳过: style=" + style +
+                  ", stages=" + stages.length +
+                  (pid ? "" : ", 缺少 taskProcessId"));
+                skipped++;
+                return;
+              }
+              var claimableCount = 0;
+              for (var ci = 0; ci < stages.length; ci++) {
+                if (memberPointStageClaimable(stages[ci]).ok) claimableCount++;
+              }
+              log("会员积分阶段任务: style=" + style +
+                ", stages=" + stages.length +
+                ", 可领取=" + claimableCount +
+                ", status=" + (process.status || "-"));
+              var stageChain = Promise.resolve();
+              for (var j = 0; j < stages.length; j++) {
+                (function (stage, index) {
+                  stageChain = stageChain.then(function () {
+                    var label = "阶段" + (index + 1) + "/" + stages.length;
+                    var check = memberPointStageClaimable(stage);
+                    if (!check.ok) {
+                      if (check.reason.indexOf("奖励类型") === 0 || check.reason === "缺少奖励流水号") {
+                        log("会员积分阶段跳过 " + label + ": " + check.reason);
+                      }
+                      skipped++;
+                      return;
+                    }
+                    return awardMemberPointStage(process, stage, label).then(function (result) {
+                      if (result.status === "done") awarded++;
+                      else if (result.status === "failed") failed++;
+                      else skipped++;
+                    });
+                  });
+                })(stages[j], j);
+              }
+              return stageChain;
+            });
+          })(processes[i]);
+        }
+        return chain.then(function () {
+          var parts = [];
+          if (awarded > 0) parts.push("已领取 " + awarded + " 个");
+          if (failed > 0) parts.push("失败 " + failed + " 个");
+          var message = parts.length ? "会员积分阶段奖励" + parts.join("，") : "会员积分阶段任务暂无可领取奖励";
+          log(message);
+          return {
+            status: failed ? "failed" : "done",
+            message: message,
+            awarded: awarded,
+            failed: failed,
+            skipped: skipped
+          };
+        });
+      }).catch(function (e) {
+        log("会员积分阶段任务异常: " + e.message);
+        return {
+          status: "failed",
+          message: "会员积分阶段任务异常: " + e.message,
+          awarded: 0,
+          failed: 0,
+          skipped: 0
+        };
+      });
+    }
+
     function runHomePageTasks() {
       var findPointResult = null;
       var taskSummary = null;
+      var memberPointResult = null;
       return runHomeFindPointTasks().then(function (result) {
         findPointResult = result;
+      }).catch(function (e) {
+        var msg = e && e.message ? e.message : String(e);
+        findPointResult = { status: "failed", message: "找积分流程异常: " + msg };
+      }).then(function () {
         return collectHomeTaskWallTasks();
       }).then(function (tasks) {
         log("首页任务墙共收集 " + tasks.length + " 个任务");
         return processAllTasks(tasks);
       }).then(function (summary) {
         taskSummary = summary;
-        var findMessage = findPointResult && findPointResult.message ? findPointResult.message : "找积分完成";
-        var taskMessage = summary && summary.message ? summary.message : "首页任务墙完成";
-        var failed = (findPointResult && findPointResult.status === "failed") || (summary && summary.failed > 0);
-        return {
-          status: failed ? "failed" : "done",
-          message: findMessage + "；首页任务墙：" + taskMessage,
-          findPoint: findPointResult,
-          tasks: summary
-        };
       }).catch(function (e) {
         var msg = e && e.message ? e.message : String(e);
-        log("首页任务流程异常: " + msg);
-        return {
+        log("首页任务墙流程异常: " + msg);
+        taskSummary = { done: 0, failed: 0, skipped: 0, timeout: 0, message: "首页任务墙异常: " + msg };
+      }).then(function () {
+        return runMemberPointPhaseTasks();
+      }).then(function (result) {
+        memberPointResult = result;
+      }).catch(function (e) {
+        var msg = e && e.message ? e.message : String(e);
+        memberPointResult = {
           status: "failed",
-          message: "首页任务流程异常: " + msg,
+          message: "会员积分阶段任务异常: " + msg,
+          awarded: 0,
+          failed: 0,
+          skipped: 0
+        };
+      }).then(function () {
+        var findMessage = findPointResult && findPointResult.message ? findPointResult.message : "找积分完成";
+        var taskMessage = taskSummary && taskSummary.message ? taskSummary.message : "首页任务墙完成";
+        var memberMessage = memberPointResult && memberPointResult.message ? memberPointResult.message : "会员积分阶段任务完成";
+        var failed = (findPointResult && findPointResult.status === "failed") ||
+          (taskSummary && taskSummary.failed > 0) ||
+          (memberPointResult && memberPointResult.status === "failed");
+        return {
+          status: failed ? "failed" : "done",
+          message: findMessage + "；首页任务墙：" + taskMessage + "；会员积分：" + memberMessage,
           findPoint: findPointResult,
-          tasks: taskSummary
+          tasks: taskSummary,
+          memberPoint: memberPointResult
         };
       });
     }
@@ -1485,6 +1723,7 @@
         }).then(function (result) {
           state.homeFindPoint = result.findPoint;
           state.homeTasks = result.tasks;
+          state.memberPoint = result.memberPoint;
           state.homeLastSummary = result;
           saveState(state);
           log(result && result.message ? result.message : "首页任务完成");
@@ -1573,6 +1812,9 @@
       pickTaskProcess: pickTaskProcess,
       extractHomePointTask: extractHomePointTask,
       runHomeFindPointTasks: runHomeFindPointTasks,
+      collectMemberPointProcesses: collectMemberPointProcesses,
+      memberPointStageClaimable: memberPointStageClaimable,
+      runMemberPointPhaseTasks: runMemberPointPhaseTasks,
       collectHomeTaskWallTasks: collectHomeTaskWallTasks,
       runHomePageTasks: runHomePageTasks,
       pageKind: pageKind,
