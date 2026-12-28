@@ -10,6 +10,7 @@
     var MAX_RUNTIME_MS = 10 * 60 * 1000;
     var HOME_CHANNEL = "homepage_feeds";
     var HOME_POINT_STYLE = "DOWNWARD_POINT";
+    var SCRIPT_VERSION = "2026-12-28.3";
 
     var API = {
       CALENDAR: "com.alipay.amic.biz.rpc.signin.h5.queryMemberSigninCalendar",
@@ -392,6 +393,7 @@
       return bridgeCall("rpc", {
         operationType: operationType,
         requestData: [merged],
+        getResponse: true,
         disableLimitView: true
       }, 30000).then(normalizeResponse);
     }
@@ -739,6 +741,10 @@
                 added++;
               }
               log("首页任务墙第 " + pageNo + " 页: " + items.length + " 个，新增 " + added);
+              if (pageNo === 1 && items.length === 0) {
+                var keys = data && typeof data === "object" ? Object.keys(data).slice(0, 12) : [];
+                log("首页任务墙第 1 页为空: keys=" + (keys.length ? keys.join(",") : "-"));
+              }
               if (added === 0) stop = true;
             }).catch(function (e) {
               log("首页任务墙第 " + pageNo + " 页异常: " + e.message);
@@ -1280,7 +1286,7 @@
         var process = picked.process;
         if (!config && !process) {
           log("未找到找积分任务: " + picked.diagnostic);
-          return { status: "skipped", message: "未找到找积分任务" };
+          return { status: "skipped", message: "找积分任务当前无任务" };
         }
         if (process && isHomePointDone(process)) {
           log("今日找积分已完成");
@@ -1464,6 +1470,7 @@
       }
       state.manual = !!manual;
       updateUIStatus("等待 AlipayJSBridge...");
+      log("脚本版本 " + SCRIPT_VERSION);
       log((manual ? "手动重跑" : "自动执行") + "开始 " + today + (kind === "home" ? "（会员首页）" : "（签到页）"));
       if (kind === "home") {
         return waitForBridge(15000).then(function () {
