@@ -10,7 +10,7 @@
     var MAX_RUNTIME_MS = 10 * 60 * 1000;
     var HOME_CHANNEL = "homepage_feeds";
     var HOME_POINT_STYLE = "DOWNWARD_POINT";
-    var SCRIPT_VERSION = "2026-12-28.3";
+    var SCRIPT_VERSION = "2026-12-28.4";
 
     var API = {
       CALENDAR: "com.alipay.amic.biz.rpc.signin.h5.queryMemberSigninCalendar",
@@ -497,7 +497,10 @@
       if (cfg.targetDisplayMode === "queueTask") return { ok: false, reason: "queueTask" };
       if (nonEmpty(cfg.deepLinkUrl)) return { ok: false, reason: "deepLinkUrl" };
       if (nonEmpty(cfg.finishAction)) return { ok: false, reason: "finishAction" };
-      if (cfg.actionUrl && !/^https?:\/\//i.test(String(cfg.actionUrl))) return { ok: false, reason: "non-http-actionUrl" };
+      if (cfg.actionUrl) {
+        var actionUrl = String(cfg.actionUrl).trim();
+        if (/^(?:javascript|data|vbscript):/i.test(actionUrl)) return { ok: false, reason: "unsafe-actionUrl" };
+      }
       var info = parseTargetBusiness(task);
       if (!info) return { ok: false, reason: "no-targetBusiness" };
       if (info.bizType !== "BROWSE") return { ok: false, reason: "bizType:" + info.bizType };
