@@ -94,6 +94,7 @@
         tasks: {},
         signIn: null,
         homeFindPoint: null,
+        homeTasks: null,
         lastRunAt: 0,
         homeLastRunAt: 0
       };
@@ -222,6 +223,17 @@
       return !!v;
     }
 
+    function isPlainObject(v) {
+      return !!v && typeof v === "object" && !Array.isArray(v);
+    }
+
+    function parseMaybeJson(v) {
+      if (typeof v !== "string") return v;
+      var s = v.trim();
+      if (!s || (s.charAt(0) !== "{" && s.charAt(0) !== "[")) return v;
+      try { return JSON.parse(s); } catch (e) { return v; }
+    }
+
     function normalizeResponse(raw) {
       var res = raw;
       if (typeof res === "string") {
@@ -229,8 +241,12 @@
       }
       if (!res || typeof res !== "object") return { success: false, error: "empty-response", raw: res };
       var guard = 0;
-      while (res && typeof res === "object" && res.resData && typeof res.resData === "object" && guard < 2) {
-        res = res.resData;
+      var seen = [];
+      while (isPlainObject(res) && res.resData !== undefined && res.resData !== null && guard < 6) {
+        var next = parseMaybeJson(res.resData);
+        if (!next || typeof next !== "object" || seen.indexOf(next) !== -1) break;
+        seen.push(res);
+        res = next;
         guard++;
       }
       return res;
@@ -260,12 +276,54 @@
       return msg ? String(msg) : "unknown";
     }
 
-    function getResultData(res) {
-      if (res && typeof res === "object" && res.resultData && typeof res.resultData === "object") {
-        var keys = Object.keys(res.resultData);
-        if (keys.length > 0) return res.resultData;
+    function hasBusinessData(obj) {
+      if (!isPlainObject(obj)) return false;
+      var keys = [
+        "availableTaskConfigList",
+        "availableTaskProcessList",
+        "availableTaskProcess",
+        "taskProcessVO",
+        "taskProcessVOList",
+        "categoryTaskList",
+        "pureTaskList",
+        "topTask",
+        "alipayGrowthTaskList",
+        "currentSigninStatus",
+        "hasSignIn",
+        "monthSigninRecords",
+        "weekSigninRecords",
+        "flexibleSigninRecords",
+        "sessionId",
+        "taskConfigId",
+        "taskProcessId",
+        "signinPoint"
+      ];
+      for (var i = 0; i < keys.length; i++) {
+        if (Object.prototype.hasOwnProperty.call(obj, keys[i])) return true;
       }
-      return res && typeof res === "object" ? res : {};
+      return false;
+    }
+
+    function getResultData(res) {
+      var current = parseMaybeJson(res);
+      if (!current || typeof current !== "object") return {};
+      var wrappers = ["resultData", "resData", "data"];
+      var seen = [];
+      for (var depth = 0; depth < 8; depth++) {
+        if (!isPlainObject(current) || hasBusinessData(current)) break;
+        var next = null;
+        for (var i = 0; i < wrappers.length; i++) {
+          var cand = parseMaybeJson(current[wrappers[i]]);
+          if (isPlainObject(cand) && Object.keys(cand).length > 0) {
+            next = cand;
+            break;
+          }
+        }
+        if (!next || seen.indexOf(next) !== -1) break;
+        seen.push(current);
+        current = next;
+      }
+      return current && typeof current === "object" ? current : {};
     }
 
     function mergeSourcePassMap(payload) {
@@ -636,6 +694,62 @@
       });
     }
 
+    function collectHomeTaskWallTasks() {
+      var collected = [];
+      var seen = {};
+      var session = uuid();
+      var sessionId = "";
+      var taskTopConfigId = urlParam("taskTopConfigId");
+      var taskId = urlParam("deliveryTaskId");
+      var stop = false;
+      var chain = Promise.resolve();
+      log("查询会员首页任务墙...");
+      for (var pageNo = 1; pageNo <= 3; pageNo++) {
+        (function (pageNo) {
+          chain = chain.then(function () {
+            if (stop) return;
+            var payload = {
+              source: "index",
+              sourceInfo: "index",
+              taskTopConfigId: taskTopConfigId,
+              switchNormal: true,
+              pageNo: pageNo,
+              pageSize: 8
+            };
+            if (taskId) payload.taskId = taskId;
+            if (pageNo > 1 || sessionId) {
+              payload.session = session;
+              payload.sessionId = sessionId;
+            }
+            return rpc(API.SIGN_PAGE_TASKS, payload).then(function (res) {
+              if (!responseSuccess(res)) {
+                log("首页任务墙第 " + pageNo + " 页失败: " + errorMessage(res));
+                stop = true;
+                return;
+              }
+              var data = getResultData(res);
+              if (data.sessionId) sessionId = String(data.sessionId);
+              var items = extractTasksFromSignPage(data, "index");
+              var added = 0;
+              for (var i = 0; i < items.length; i++) {
+                var item = items[i];
+                if (seen[item.key]) continue;
+                seen[item.key] = true;
+                collected.push(item.task);
+                added++;
+              }
+              log("首页任务墙第 " + pageNo + " 页: " + items.length + " 个，新增 " + added);
+              if (added === 0) stop = true;
+            }).catch(function (e) {
+              log("首页任务墙第 " + pageNo + " 页异常: " + e.message);
+              stop = true;
+            });
+          });
+        })(pageNo);
+      }
+      return chain.then(function () { return collected; });
+    }
+
     function isApplySuccess(v) {
       if (v === "SUCCESS" || v === true) return true;
       if (v && typeof v === "object") {
@@ -654,7 +768,7 @@
       } else {
         payload = {
           taskConfigId: info.configId,
-          source: "antmember",
+          source: task.__source === "index" ? "index" : "antmember",
           alipayGrowthTask: !!task.__alipayGrowthTask
         };
       }
@@ -833,6 +947,8 @@
       }
       return sleep(2000).then(function () {
         var payload = { taskProcessId: String(task.processId) };
+        if (task.__source === "index") payload.sourceInfo = "index";
+        else if (task.__source === "signPage") payload.sourceInfo = "antmember";
         if (task.__alipayGrowthTask) {
           payload.alipayGrowthFlag = true;
           payload.configId = String(info.configId);
@@ -951,29 +1067,93 @@
       });
     }
 
+    function homePointConfigStyle(config) {
+      return config && config.taskStyle ? String(config.taskStyle) : "";
+    }
+
+    function homePointProcessStyle(process) {
+      var style = process && process.taskConfig ? process.taskConfig.taskStyle : (process && process.taskStyle);
+      return style ? String(style) : "";
+    }
+
+    function collectHomePointLists(data) {
+      var configs = [];
+      var processes = [];
+      var seen = [];
+      function walk(node, depth) {
+        if (!node || typeof node !== "object" || depth > 8) return;
+        if (seen.indexOf(node) !== -1) return;
+        seen.push(node);
+        if (!Array.isArray(node)) {
+          if (Array.isArray(node.availableTaskConfigList)) {
+            for (var i = 0; i < node.availableTaskConfigList.length; i++) configs.push(node.availableTaskConfigList[i]);
+          }
+          if (Array.isArray(node.availableTaskProcessList)) {
+            for (var j = 0; j < node.availableTaskProcessList.length; j++) processes.push(node.availableTaskProcessList[j]);
+          }
+        }
+        if (Array.isArray(node)) {
+          for (var ai = 0; ai < node.length && ai < 100; ai++) walk(node[ai], depth + 1);
+          return;
+        }
+        for (var k in node) {
+          if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+          var v = node[k];
+          if (v && typeof v === "object") walk(v, depth + 1);
+        }
+      }
+      walk(data, 0);
+      return { configs: configs, processes: processes };
+    }
+
+    function summarizeTaskStyles(list, getter) {
+      var styles = [];
+      for (var i = 0; i < list.length && i < 12; i++) {
+        var style = getter(list[i]);
+        if (style && styles.indexOf(style) === -1) styles.push(style);
+      }
+      return styles.length ? styles.join("|") : "-";
+    }
+
+    function homePointDiagnostic(data, lists) {
+      var keys = [];
+      var unwrapped = getResultData(data);
+      if (unwrapped && typeof unwrapped === "object" && !Array.isArray(unwrapped)) keys = Object.keys(unwrapped).slice(0, 12);
+      return "keys=" + (keys.length ? keys.join(",") : "-") +
+        ", configs=" + lists.configs.length +
+        ", processes=" + lists.processes.length +
+        ", configStyles=" + summarizeTaskStyles(lists.configs, homePointConfigStyle) +
+        ", processStyles=" + summarizeTaskStyles(lists.processes, homePointProcessStyle);
+    }
+
     function extractHomePointTask(data) {
       var config = null;
       var process = null;
-      if (!data || typeof data !== "object") return { config: config, process: process };
-      var configs = Array.isArray(data.availableTaskConfigList) ? data.availableTaskConfigList : [];
-      var processes = Array.isArray(data.availableTaskProcessList) ? data.availableTaskProcessList : [];
+      var lists = collectHomePointLists(data);
+      var configs = lists.configs;
+      var processes = lists.processes;
       for (var i = 0; i < configs.length; i++) {
         var c = configs[i];
-        if (c && c.taskStyle === HOME_POINT_STYLE) {
+        if (homePointConfigStyle(c) === HOME_POINT_STYLE) {
           config = c;
           break;
         }
       }
       for (var j = 0; j < processes.length; j++) {
         var p = processes[j];
-        var style = p && p.taskConfig ? p.taskConfig.taskStyle : (p && p.taskStyle);
-        if (style === HOME_POINT_STYLE) {
+        if (homePointProcessStyle(p) === HOME_POINT_STYLE) {
           process = p;
           break;
         }
       }
       if (!config && process && process.taskConfig) config = process.taskConfig;
-      return { config: config, process: process };
+      return {
+        config: config,
+        process: process,
+        configCount: configs.length,
+        processCount: processes.length,
+        diagnostic: homePointDiagnostic(data, lists)
+      };
     }
 
     function isHomePointDone(process) {
@@ -1034,13 +1214,14 @@
         log("今日找积分已完成");
         return Promise.resolve({ status: "already", message: "今日找积分已完成" });
       }
+      var uniqueTs = Date.now();
       var completed = 0;
       var failed = 0;
       function completeOne(pos, attempt) {
         attempt = attempt || 0;
         if (isHomePointDone(process)) return Promise.resolve();
         if (runStart && Date.now() - runStart > MAX_RUNTIME_MS) return Promise.resolve();
-        var outBizNo = String(userId || "qx") + "_" + Date.now() + "_" + pos;
+        var outBizNo = String(userId || "qx") + "_" + uniqueTs + "_" + pos;
         log("执行找积分 " + (pos + 1) + "/" + remaining + "...");
         return rpc(API.HOME_COMPLETE_TASK, {
           taskProcessId: String(process.taskProcessId),
@@ -1094,12 +1275,11 @@
           log("找积分任务查询失败: " + errorMessage(res));
           return { status: "failed", message: "找积分任务查询失败: " + errorMessage(res) };
         }
-        var data = getResultData(res);
-        var picked = extractHomePointTask(data);
+        var picked = extractHomePointTask(res);
         var config = picked.config;
         var process = picked.process;
         if (!config && !process) {
-          log("未找到找积分任务");
+          log("未找到找积分任务: " + picked.diagnostic);
           return { status: "skipped", message: "未找到找积分任务" };
         }
         if (process && isHomePointDone(process)) {
@@ -1124,6 +1304,38 @@
       }).catch(function (e) {
         log("找积分流程异常: " + e.message);
         return { status: "failed", message: "找积分流程异常: " + e.message };
+      });
+    }
+
+    function runHomePageTasks() {
+      var findPointResult = null;
+      var taskSummary = null;
+      return runHomeFindPointTasks().then(function (result) {
+        findPointResult = result;
+        return collectHomeTaskWallTasks();
+      }).then(function (tasks) {
+        log("首页任务墙共收集 " + tasks.length + " 个任务");
+        return processAllTasks(tasks);
+      }).then(function (summary) {
+        taskSummary = summary;
+        var findMessage = findPointResult && findPointResult.message ? findPointResult.message : "找积分完成";
+        var taskMessage = summary && summary.message ? summary.message : "首页任务墙完成";
+        var failed = (findPointResult && findPointResult.status === "failed") || (summary && summary.failed > 0);
+        return {
+          status: failed ? "failed" : "done",
+          message: findMessage + "；首页任务墙：" + taskMessage,
+          findPoint: findPointResult,
+          tasks: summary
+        };
+      }).catch(function (e) {
+        var msg = e && e.message ? e.message : String(e);
+        log("首页任务流程异常: " + msg);
+        return {
+          status: "failed",
+          message: "首页任务流程异常: " + msg,
+          findPoint: findPointResult,
+          tasks: taskSummary
+        };
       });
     }
 
@@ -1259,12 +1471,13 @@
           state.homeLastRunAt = Date.now();
           saveState(state);
           updateUIStatus("运行中...");
-          return runHomeFindPointTasks();
+          return runHomePageTasks();
         }).then(function (result) {
-          state.homeFindPoint = result;
+          state.homeFindPoint = result.findPoint;
+          state.homeTasks = result.tasks;
           state.homeLastSummary = result;
           saveState(state);
-          log(result && result.message ? result.message : "找积分完成");
+          log(result && result.message ? result.message : "首页任务完成");
           updateUIStatus(result && result.status === "failed" ? "部分完成" : "已完成");
         }).catch(function (e) {
           log("运行异常: " + (e && e.message ? e.message : e));
@@ -1350,6 +1563,8 @@
       pickTaskProcess: pickTaskProcess,
       extractHomePointTask: extractHomePointTask,
       runHomeFindPointTasks: runHomeFindPointTasks,
+      collectHomeTaskWallTasks: collectHomeTaskWallTasks,
+      runHomePageTasks: runHomePageTasks,
       pageKind: pageKind,
       beijingDate: beijingDate,
       beijingCompactDate: beijingCompactDate,
